@@ -20,7 +20,7 @@ from octo.data.utils.data_utils import (
     tree_map,
 )
 from octo.utils.spec import ModuleSpec
-
+from experiments.utils.finetuning import create_negative_demonstrations
 
 def apply_trajectory_transforms(
     dataset: dl.DLataset,
@@ -271,6 +271,7 @@ def make_dataset_from_rlds(
     num_parallel_calls: int = tf.data.AUTOTUNE,
     discount: float = 0.98,
     num_final_repeat: int = 3,
+    exclude_empty_lang_instr: bool = False,
 ) -> Tuple[dl.DLataset, dict]:
     """This function is responsible for loading a specific RLDS dataset from storage and getting it into a
     standardized format. Yields a dataset of trajectories. Does not include CPU-intensive operations.
@@ -325,6 +326,7 @@ def make_dataset_from_rlds(
         ignore_errors (bool): If true, skips erroneous dataset elements via dataset.ignore_errors(). Default: False.
         num_parallel_reads (int): number of parallel read workers. Default to AUTOTUNE.
         num_parallel_calls (int): number of parallel calls for traj_map operations. Default to AUTOTUNE.
+        exclude_empty_lang_instr (bool): If true, excludes trajectories with empty language instructions.
     Returns:
         Dataset of trajectories where each step has the following fields:
         - observation:
@@ -338,7 +340,7 @@ def make_dataset_from_rlds(
         - dataset_name                  # name of the dataset
     """
     REQUIRED_KEYS = {"observation", "action"}
-
+    print(f"Loading dataset {name} from {data_dir}...")
     def restructure(traj):
         # apply a standardization function, if provided
         if standardize_fn is not None:
@@ -472,9 +474,24 @@ def make_dataset_from_rlds(
     if ignore_errors:
         dataset = dataset.ignore_errors()
 
+    # type: dlimp.dataset.DLataset
     dataset = dataset.traj_map(restructure, num_parallel_calls).filter(
         is_nonzero_length
     )
+    # Include filter for removing trajectories with no language labels, i.e. where == b''
+    def has_empty_language_instruction(example):
+        """Check if trajectory has empty language instruction."""
+        lang_instruction = example['task']['language_instruction']
+        # the language prompt is repeated for traj_len times, so we only check the first one
+        return lang_instruction[0] == b''
+        
+    def has_non_empty_language_instruction(example):
+        """Check if trajectory has non-empty language instruction."""
+        return tf.logical_not(has_empty_language_instruction(example))
+        
+    if exclude_empty_lang_instr:
+        print("Excluding trajectories with empty language instructions...")
+        dataset = dataset.filter(has_non_empty_language_instruction)
 
     if not skip_norm:
         dataset = dataset.traj_map(
@@ -499,6 +516,7 @@ def make_single_dataset(
     train: bool,
     traj_transform_kwargs: dict = {},
     frame_transform_kwargs: dict = {},
+    exclude_empty_lang_instr: bool = False,
 ) -> dl.DLataset:
     """Creates a single dataset from kwargs. Returns a dataset of trajectories.
 
@@ -511,6 +529,7 @@ def make_single_dataset(
     dataset, dataset_statistics = make_dataset_from_rlds(
         **dataset_kwargs,
         train=train,
+        exclude_empty_lang_instr=exclude_empty_lang_instr,
     )
     dataset = apply_trajectory_transforms(dataset, **traj_transform_kwargs, train=train)
     dataset = apply_frame_transforms(dataset, **frame_transform_kwargs, train=train)
@@ -535,6 +554,10 @@ def make_interleaved_dataset(
     balance_weights: bool = False,
     traj_transform_threads: Optional[int] = None,
     traj_read_threads: Optional[int] = None,
+    exclude_empty_lang_instr: bool = False,
+    create_negative_demos: bool = False,
+    negative_demo_ratio: float = 0.05,
+    seed: int = None,
 ) -> dl.DLataset:
     """Creates an interleaved dataset from list of dataset kwargs. Returns a dataset of batched frames.
 
@@ -557,7 +580,11 @@ def make_interleaved_dataset(
             datasets according to their sampling weights. If None, defaults to AUTOTUNE for every dataset.
         traj_read_threads: total number of parallel read workers for trajectory transforms, distributed across
             datasets according to their sampling weights. If None, defaults to AUTOTUNE for every dataset.
+        exclude_empty_lang_instr: if True, excludes trajectories with empty language instructions.
+        create_negative_demos: if True, creates negative demonstrations for each dataset.
+        negative_demo_ratio: ratio of negative demonstrations to positive demonstrations in the dataset.
     """
+    logging.info(f"in make_interleaved_ds: exclude_empty_lang_instr: {exclude_empty_lang_instr}, create_negative_demos: {create_negative_demos}, negative_demo_ratio: {negative_demo_ratio}")
     # default to uniform sampling
     if not sample_weights:
         sample_weights = [1.0] * len(dataset_kwargs_list)
@@ -570,7 +597,7 @@ def make_interleaved_dataset(
     dataset_sizes = []
     all_dataset_statistics = {}
     for dataset_kwargs in dataset_kwargs_list:
-        _, dataset_statistics = make_dataset_from_rlds(**dataset_kwargs, train=train)
+        _, dataset_statistics = make_dataset_from_rlds(**dataset_kwargs, train=train, exclude_empty_lang_instr=exclude_empty_lang_instr)
         dataset_sizes.append(dataset_statistics["num_transitions"])
         assert (
             dataset_kwargs["name"] not in all_dataset_statistics
@@ -603,7 +630,42 @@ def make_interleaved_dataset(
             num_parallel_calls=threads,
             num_parallel_reads=reads,
             dataset_statistics=all_dataset_statistics[dataset_kwargs["name"]],
+            exclude_empty_lang_instr=exclude_empty_lang_instr
         )
+        
+        if create_negative_demos:
+            dataset, _ = create_negative_demonstrations(
+                dataset,
+                negative_ratio=negative_demo_ratio,
+                seed=seed,
+            )
+
+        # ONLY for debugging purposes, uncomment to count empty language instructions
+        # type(dataset) is dlimp.dataset.DLataset
+        # print("Counting empty language instructions...")
+        # empty_count = 0
+        # total_count = 0
+        # unique_lang_instructions = set()
+
+        # return dataset
+        # for example in dataset:
+        #     total_count += 1
+        #     lang_instruction = np.unique(example['task']['language_instruction'].numpy())
+
+        #     lang_val = lang_instruction[0] 
+        #     unique_lang_instructions.add(lang_val)
+        #     is_empty = (lang_val == b'')
+            
+        #     if is_empty:
+        #         empty_count += 1
+                
+        #     if total_count % 5000 == 0:
+        #         print(f"Processed {total_count} trajectories, found {empty_count} empty ({empty_count/total_count*100:.1f}%)")
+        #         break
+        # print(f"Unique language instructions: {len(unique_lang_instructions)}")
+        # print(f"Found {empty_count} empty language instructions ({empty_count/total_count*100:.1f}%)")
+        # print(f"Number of trajectories in dataset: {total_count}")
+
         dataset = apply_trajectory_transforms(
             dataset.repeat(),
             **traj_transform_kwargs,

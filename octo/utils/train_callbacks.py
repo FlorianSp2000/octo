@@ -30,6 +30,7 @@ def create_validation_dataset(
     traj_transform_kwargs: dict,
     frame_transform_kwargs: dict,
     train: bool = False,
+    exclude_empty_lang_instr: bool = False
 ):
     """Creates a dataset for validation and visualization purposes.
 
@@ -52,8 +53,51 @@ def create_validation_dataset(
             "num_parallel_calls": 16,
         },
         train=train,
+        exclude_empty_lang_instr=exclude_empty_lang_instr
     )
 
+def create_deterministic_validation_dataset(
+    dataset_kwargs: dict,
+    traj_transform_kwargs: dict,
+    frame_transform_kwargs: dict,
+    # seed: int = 42,
+    train: bool = False,
+    exclude_empty_lang_instr: bool = False
+):
+    """Creates a deterministic validation dataset.
+
+    :returns: Validation dataset with fixed order
+    """
+    # Set deterministic options
+    deterministic_dataset_kwargs = {
+        **dataset_kwargs,
+        "num_parallel_reads": 1,  # Serial reads for determinism
+        "num_parallel_calls": 1,  # Serial processing
+        "shuffle": False,  # No shuffling
+    }
+    
+    deterministic_traj_kwargs = {
+        **traj_transform_kwargs,
+        "num_parallel_calls": 1,  # Serial processing
+    }
+    
+    deterministic_frame_kwargs = {
+        **frame_transform_kwargs,
+        "num_parallel_calls": 1,  # Serial processing
+    }
+    
+    # tf.random.set_seed(seed)
+    # tf.config.experimental.enable_op_determinism()
+    
+    dataset = make_single_dataset(
+        dataset_kwargs=deterministic_dataset_kwargs,
+        train=train,
+        traj_transform_kwargs=deterministic_traj_kwargs,
+        frame_transform_kwargs=deterministic_frame_kwargs,
+        exclude_empty_lang_instr=exclude_empty_lang_instr
+    )
+    
+    return dataset
 
 @dataclass
 class SaveCallback(Callback):
